@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# shellcheck source=./kb-common.sh
+source "$SCRIPT_DIR/kb-common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./kb <command> [args]
+
+Commands:
+  init [role]
+  lint
+  index
+  search <query>
+  propose <record_class> <title> [--entity-id id] [--record-type type] [--scope scope] [--source-type type] [--source-ref ref]
+  approve <queue-path>
+  reject <queue-path> [reason]
+  review
+  conflicts
+  stats
+EOF
+}
+
+search_cmd() {
+  local query="$*"
+  [ -n "$query" ] || kb_die "search requires a query"
+  [ -d "$KB_DIR" ] || kb_die "kb directory not found at $KB_DIR"
+
+  if kb_has_cmd memory_search; then
+    memory_search "$KB_DIR" "$query"
+    return 0
+  fi
+
+  kb_warn "memory_search not installed; using ripgrep fallback"
+  if kb_has_cmd rg; then
+    rg -n --hidden -S "$query" "$KB_DIR" \
+      -g '*.md' \
+      -g '!.kb-index.json' \
+      -g '!_archive/**'
+  else
+    grep -Rin --exclude='.kb-index.json' --include='*.md' "$query" "$KB_DIR"
+  fi
+}
+
+propose_cmd() {
+  local record_class="${1:-}"
+  local title="${2:-}"
+  shift 2 || true
+
+  [ -n "$record_class" ] || kb_die "propose requires record_class"
+  [ -n "$title" ] || kb_die "propose requires title"
+
+  case "$record_class" in
+    entity|observation|decision) ;;
+    *)
+      kb_die "v0.2 supports entity, observation, and decision only"
+      ;;
+  esac
+
+  local entity_id="" record_type="" scope="" source_type="user-statement" source_ref="manual:proposal" capture_mode="summary" sensitivity="internal" status="active"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --entity-id) entity_id="${2:-}"; shift 2 ;;
+      --record-type) record_type="${2:-}"; shift 2 ;;
+      --scope) scope="${2:-}"; shift 2 ;;
+      --source-type) source_type="${2:-}"; shift 2 ;;
+      --source-ref) source_ref="${2:-}"; shift 2 ;;
+      --capture-mode) capture_mode="${2:-}"; shift 2 ;;
+      --sensitivity) sensitivity="${2:-}"; shift 2 ;;
+      --status) status="${2:-}"; shift 2 ;;
+      *)
+        kb_die "unknown propose option: $1"
+        ;;
+    esac
+  done
+
+  [ -n "$record_type" ] || {
+    case "$record_class" in
+      entity) record_type="profile" ;;
+      observation) record_type="log" ;;
+      decision) record_type="policy" ;;
+    esac
+  }
+
+  if [ -z "$scope" ]; then
+    if [ "$record_class" = "entity" ] || [ "$record_class" = "decision" ]; then
+      scope="shared"
+    else
+      scope="$(kb_default_role)"
+    fi
+  fi
+
+  if [ -z "$entity_id" ]; then
+    case "$record_class" in
+      entity) entity_id="client:$(kb_slugify "$title")" ;;
+      *) entity_id="" ;;
+    esac
+  fi
+
+  mkdir -p "$KB_DIR/_queue"
+  local slug timestamp out
+  slug="$(kb_slugify "$title")"
+  timestamp="$(date -u +"%Y%m%dT%H%M%SZ")"
+  out="$KB_DIR/_queue/${timestamp}-${slug}.md"
+
+  cat >"$out" <<EOF
+---
+title: "$title"
+record_class: $record_class
+record_type: $record_type
+entity_ids: [${entity_id:+$entity_id}]
+status: $status
+tags: []
+source_type: $source_type
+source_ref: "$source_ref"
+capture_mode: $capture_mode
+verification: unverified
+scope: $scope
+sensitivity: $sensitivity
+$( [ "$record_class" = "decision" ] && printf '%s\n' 'supersedes: ""' )
+$( [ "$record_class" = "decision" ] && printf '%s\n' 'evidence: []' )
+---
+
+## Summary
+
+Pending approval.
+EOF
+
+  printf 'proposed entry: %s\n' "${out#$KB_ROOT/}"
+}
+
+approve_cmd() {
+  local input="${1:-}"
+  [ -n "$input" ] || kb_die "approve requires a queue path"
+  local source_path="$input"
+  [ -f "$source_path" ] || source_path="$KB_ROOT/$input"
+  [ -f "$source_path" ] || kb_die "queue file not found: $input"
+
+  destination="$(kb_record_destination "$source_path")"
+  mkdir -p "$(dirname "$destination")"
+  kb_inject_system_metadata "$source_path"
+  mv "$source_path" "$destination"
+  "$SCRIPT_DIR/kb-index.sh" >/dev/null
+  printf 'approved: %s\n' "${destination#$KB_ROOT/}"
+}
+
+reject_cmd() {
+  local input="${1:-}"
+  local reason="${2:-rejected}"
+  [ -n "$input" ] || kb_die "reject requires a queue path"
+  local source_path="$input"
+  [ -f "$source_path" ] || source_path="$KB_ROOT/$input"
+  [ -f "$source_path" ] || kb_die "queue file not found: $input"
+
+  printf '%s | %s | %s\n' "$(kb_now_utc)" "${source_path#$KB_ROOT/}" "$reason" >>"$KB_DIR/_queue/.rejected.log"
+  rm -f "$source_path"
+  printf 'rejected: %s\n' "$input"
+}
+
+conflicts_cmd() {
+  [ -d "$KB_DIR/_conflicts" ] || kb_die "conflict queue not found at $KB_DIR/_conflicts"
+  local output
+  output="$(find "$KB_DIR/_conflicts" -type f -name '*.md' | sort | sed "s#^$KB_ROOT/##")"
+  if [ -z "$output" ]; then
+    printf 'no conflicts queued\n'
+  else
+    printf '%s\n' "$output"
+  fi
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  init)
+    shift
+    exec "$SCRIPT_DIR/kb-init.sh" "$@"
+    ;;
+  lint)
+    shift
+    exec "$SCRIPT_DIR/kb-lint.sh" "$@"
+    ;;
+  index)
+    shift
+    exec "$SCRIPT_DIR/kb-index.sh" "$@"
+    ;;
+  review)
+    shift
+    exec "$SCRIPT_DIR/kb-review.sh" "$@"
+    ;;
+  stats)
+    shift
+    exec "$SCRIPT_DIR/kb-stats.sh" "$@"
+    ;;
+  search)
+    shift
+    search_cmd "$@"
+    ;;
+  propose)
+    shift
+    propose_cmd "$@"
+    ;;
+  approve)
+    shift
+    approve_cmd "$@"
+    ;;
+  reject)
+    shift
+    reject_cmd "$@"
+    ;;
+  conflicts)
+    shift
+    conflicts_cmd "$@"
+    ;;
+  ""|-h|--help|help)
+    usage
+    ;;
+  *)
+    kb_die "unknown command: $cmd"
+    ;;
+esac

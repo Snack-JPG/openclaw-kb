@@ -1,0 +1,32 @@
+version: 2
+
+org:
+  name: "OpenClaw Demo Org"
+  industry: "Professional Services"
+
+agents:
+  marketing-agent-1:
+    role: marketing
+    description: "Single-agent MVP owner for content, research, and campaigns"
+
+roles:
+  marketing:
+    cross_access: []
+
+capture:
+  default_mode: propose
+  notify_on_capture: true
+  require_source: true
+  auto_approve: []
+
+lifecycle:
+  review_cycles:
+    entity: 90
+    observation: null
+    decision: null
+  archive_requires_approval: true
+
+search:
+  engine: memory_search
+  include_archive: false
+  rank_by_verification: true
